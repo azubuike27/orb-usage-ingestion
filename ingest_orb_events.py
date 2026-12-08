@@ -22,7 +22,9 @@ WHY BACKFILL IS THE DEFAULT MODE
     (12 hours by default). February data sent in November is far outside that, so
     it goes through Orb's backfill flow: create backfill -> ingest events with
     backfill_id -> close backfill. `--mode direct` skips backfill; use it to see
-    the real rejection message for yourself.
+    the real rejection message for yourself. If a direct run does get events in,
+    a later backfill of the same file is refused (it would count them twice)
+    unless you pass --replace-existing or --force.
 
 EXIT CODES
     0  everything sent, nothing rejected
@@ -42,6 +44,7 @@ import logging
 import os
 import re
 import sys
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -69,6 +72,8 @@ SCI_NOTATION_ID_RE = re.compile(r"^\d+\.\d+[eE][+-]?\d+$")       # 8.90E+08
 SYSTEMIC_FAILURE_THRESHOLD = 10        # this many single-event rejections in a row -> stop
 MAX_CONSECUTIVE_TRANSIENT_BATCHES = 3  # this many dead batches in a row -> stop
 VERIFY_SAMPLE_SIZE = 100
+VERIFY_POLL_SECONDS = 10   # how often --verify asks Orb whether a closed backfill is reflected
+VERIFY_WAIT_SECONDS = 300  # how long --verify waits for that before giving up
 
 
 class RowRejected(Exception):
@@ -289,7 +294,7 @@ def chunks(iterable, size: int):
 def describe(exc: Exception) -> str:
     status = getattr(exc, "status_code", None)
     body = getattr(exc, "body", None)
-    detail = json.dumps(body)[:300] if body else str(exc)[:300]
+    detail = json.dumps(body)[:600] if body else str(exc)[:600]  # keep Orb's exact message
     return f"HTTP {status}: {detail}" if status else f"{type(exc).__name__}: {detail}"
 
 
@@ -356,13 +361,44 @@ def ingest_batch(client, batch: list, backfill_id, stats: Stats, failed_fh):
 # --------------------------------------------------------------------------- #
 # Backfill lifecycle + local state
 # --------------------------------------------------------------------------- #
-def make_run_key(path: Path, args) -> str:
+def file_digest(path: Path, extra: str) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(1 << 20), b""):
             digest.update(block)
-    digest.update(f"|{args.event_name}|{args.keep_zeros}|{args.replace_existing}".encode())
+    digest.update(extra.encode())
     return digest.hexdigest()[:16]
+
+
+def make_run_key(path: Path, args) -> str:
+    """Identifies one backfill run: this file, this event name, these options."""
+    return file_digest(path, f"|{args.event_name}|{args.keep_zeros}|{args.replace_existing}")
+
+
+def make_direct_key(path: Path, event_name: str) -> str:
+    """Identifies 'this file sent straight to Orb under this event name' (options don't matter)."""
+    return "direct-" + file_digest(path, f"|{event_name}")
+
+
+def record_direct_run(state_path: Path, direct_key: str, ingested: int):
+    state = load_state(state_path)
+    state[direct_key] = {"ingested": ingested}
+    save_state(state_path, state)
+
+
+def check_no_direct_run(state_path: Path, direct_key: str, args):
+    """
+    A direct run that got events in is a NON-backfill copy of this data. Orb does not
+    compare backfill events with non-backfill ones, so backfilling the same file now
+    would count every event twice - unless the backfill REPLACES existing events.
+    """
+    entry = load_state(state_path).get(direct_key)
+    if entry and not args.force and not args.replace_existing:
+        raise FatalError(
+            f"An earlier --mode direct run already ingested {entry['ingested']} events from this file. "
+            "Backfilling the same data now would count it twice. Use --replace-existing if the "
+            "backfill should replace them, or --force if you are sure."
+        )
 
 
 def load_state(path: Path) -> dict:
@@ -413,16 +449,36 @@ def close_backfill(client, state_path: Path, run_key: str, backfill_id: str):
     state = load_state(state_path)
     state[run_key] = {"backfill_id": backfill_id, "status": "closed"}
     save_state(state_path, state)
-    log.info("Closed backfill %s - usage is now reflected in Orb", backfill_id)
+    log.info("Close request accepted for backfill %s. Orb now reflects the usage in the "
+             "background; its status becomes 'reflected' when that is done.", backfill_id)
+
+
+def wait_until_reflected(client, backfill_id):
+    """
+    Closing a backfill is asynchronous: Orb works in the background and moves the
+    backfill to 'reflected' when done. Until then Orb showed events_ingested=0 and a
+    search found none of our events, so verifying earlier gives a misleading answer.
+    """
+    deadline = time.monotonic() + VERIFY_WAIT_SECONDS
+    while True:
+        bf = client.events.backfills.fetch(backfill_id)
+        if bf.status == "reflected" or time.monotonic() >= deadline:
+            return bf
+        log.info("Backfill %s is '%s', waiting for 'reflected'...", backfill_id, bf.status)
+        time.sleep(VERIFY_POLL_SECONDS)
 
 
 def verify(client, backfill_id, stats: Stats, start: datetime, end: datetime):
     """Don't trust a 200 alone: ask Orb what it actually holds."""
     try:
         if backfill_id:
-            bf = client.events.backfills.fetch(backfill_id)
+            bf = wait_until_reflected(client, backfill_id)
             log.info("Orb backfill %s: status=%s events_ingested=%s (this run sent %s)",
                      backfill_id, bf.status, bf.events_ingested, stats.counts["events_ingested"])
+            if bf.status != "reflected":
+                log.warning("Backfill is still '%s' after %ss. Orb reflects it in the background, "
+                            "so check again later (events.backfills.fetch).", bf.status, VERIFY_WAIT_SECONDS)
+                return
         keys = stats.sample_keys
         if keys:
             found = client.events.search(
@@ -512,8 +568,10 @@ def run(args, out_dir: Path) -> int:
         else:
             state_path = out_dir / "state.json"
             run_key = make_run_key(path, args) if args.mode == "backfill" else None
+            direct_key = make_direct_key(path, args.event_name)
             try:
                 if args.mode == "backfill":
+                    check_no_direct_run(state_path, direct_key, args)
                     backfill_id = open_backfill(client, state_path, run_key, start, end, args)
                 for number, batch in enumerate(chunks(events, args.batch_size), start=1):
                     ingest_batch(client, batch, backfill_id, stats, failed_fh)
@@ -531,6 +589,8 @@ def run(args, out_dir: Path) -> int:
             except FatalError as exc:
                 log.error("%s", exc)
                 aborted = True
+            if args.mode == "direct" and stats.counts["events_ingested"]:
+                record_direct_run(state_path, direct_key, stats.counts["events_ingested"])
             if args.verify and not aborted and (closed or args.mode == "direct"):
                 verify(client, backfill_id, stats, start, end)
 

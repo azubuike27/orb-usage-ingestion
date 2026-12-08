@@ -108,10 +108,16 @@ class CleanRowTests(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # Mock Orb server
 # --------------------------------------------------------------------------- #
-def make_server(poison=(), fail_first_ingest=False, status_override=None):
-    """poison: transaction_count values that make the mock reject a whole batch with 400."""
+def make_server(poison=(), fail_first_ingest=False, status_override=None,
+                pending_fetches=0, never_reflect=False):
+    """
+    poison: transaction_count values that make the mock reject a whole batch with 400.
+    pending_fetches / never_reflect: like real Orb, a CLOSED backfill reports 'pending'
+    for a while before 'reflected' (or never, to test giving up).
+    """
     st = {"poison": set(poison), "ingest_calls": 0, "created": 0, "closed": [],
-          "ingest_backfill_ids": [], "keys": set(), "fail_first": fail_first_ingest}
+          "ingest_backfill_ids": [], "keys": set(), "fail_first": fail_first_ingest,
+          "fetch_calls": 0, "pending_fetches": pending_fetches, "never_reflect": never_reflect}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -132,8 +138,12 @@ def make_server(poison=(), fail_first_ingest=False, status_override=None):
         def do_GET(self):
             path = urlparse(self.path).path.rstrip("/")
             if "/events/backfills/" in path:
-                return self._send(200, {"id": path.rsplit("/", 1)[-1], "status": "pending",
-                                        "events_ingested": len(st["keys"])})
+                bf_id = path.rsplit("/", 1)[-1]
+                st["fetch_calls"] += 1
+                reflected = (bf_id in st["closed"] and not st["never_reflect"]
+                             and st["fetch_calls"] > st["pending_fetches"])
+                return self._send(200, {"id": bf_id, "status": "reflected" if reflected else "pending",
+                                        "events_ingested": len(st["keys"]) if reflected else 0})
             self._send(404, {"status": 404, "title": "not found"})
 
         def do_POST(self):
@@ -245,6 +255,24 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(st["created"], 0)
         self.assertEqual(st["ingest_backfill_ids"], [None])
 
+    def test_backfill_refused_after_direct_run_that_ingested(self):
+        st = self.serve()                                   # mock accepts direct events here
+        path = self.write_csv(CLEAN_CSV)
+        self.assertEqual(self.run_script(path, "--mode", "direct"), 0)
+        self.assertEqual(self.run_script(path), 1)          # backfill refused: would double count
+        self.assertEqual(st["created"], 0)
+        self.assertEqual(self.run_script(path, "--replace-existing"), 0)   # replacing is safe
+        self.assertEqual(st["created"], 1)
+
+    def test_backfill_allowed_after_direct_run_that_ingested_nothing(self):
+        st = self.serve(poison={1290, 3, 5, 7})             # every direct batch is rejected
+        path = self.write_csv(CLEAN_CSV)
+        self.assertEqual(self.run_script(path, "--mode", "direct"), 1)
+        self.assertEqual(self.summary()["counts"].get("events_ingested", 0), 0)
+        st["poison"].clear()
+        self.assertEqual(self.run_script(path), 0)          # nothing to double count
+        self.assertEqual(st["created"], 1)
+
     # ---- failures ----
     def test_bad_event_is_isolated_backfill_stays_open_then_resumes(self):
         rows = [f"acct{i},02-2026,id{i:03d},checking,bank_a,{i + 1},1" for i in range(1, 31)]
@@ -288,6 +316,26 @@ class IntegrationTests(unittest.TestCase):
     def test_verify_finds_events(self):
         self.serve()
         self.assertEqual(self.run_script(self.write_csv(CLEAN_CSV), "--verify"), 0)
+
+    def test_verify_waits_until_backfill_is_reflected(self):
+        self.serve(pending_fetches=2)
+        with mock.patch.object(ing, "VERIFY_POLL_SECONDS", 0.05), \
+             self.assertLogs("orb_ingest", level="INFO") as logs:
+            self.assertEqual(self.run_script(self.write_csv(CLEAN_CSV), "--verify"), 0)
+        text = "\n".join(logs.output)
+        self.assertIn("waiting for 'reflected'", text)
+        self.assertIn("status=reflected", text)
+        self.assertIn("4 of 4 sampled events found", text)
+
+    def test_verify_gives_up_politely_if_never_reflected(self):
+        self.serve(never_reflect=True)
+        with mock.patch.object(ing, "VERIFY_POLL_SECONDS", 0.05), \
+             mock.patch.object(ing, "VERIFY_WAIT_SECONDS", 0.2), \
+             self.assertLogs("orb_ingest", level="INFO") as logs:
+            self.assertEqual(self.run_script(self.write_csv(CLEAN_CSV), "--verify"), 0)
+        text = "\n".join(logs.output)
+        self.assertIn("still 'pending'", text)
+        self.assertNotIn("sampled events found", text)   # no misleading "not found"
 
     def test_missing_column_is_fatal(self):
         self.serve()
