@@ -102,6 +102,9 @@ the wrong period. The script deliberately has no such shortcut.
   it already closed (`--force` overrides). It also refuses to backfill a file that an earlier
   `--mode direct` run already got in, because Orb does not compare backfill events with normal
   ones and would count them twice (`--replace-existing` or `--force` override).
+  The guard only protects one machine, because `state.json` is local and is not in the repo.
+  Running again against the same sandbox from another machine creates a second backfill. Use
+  `--replace-existing`, or revert the first backfill, before you do.
 - **Crash halfway:** just re-run. Same keys, same backfill, nothing duplicates.
 
 ## Outputs and exit codes
